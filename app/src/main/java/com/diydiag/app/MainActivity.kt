@@ -1,0 +1,296 @@
+package com.diydiag.app
+
+import android.app.AlertDialog
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Color
+import android.graphics.Typeface
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.hoho.android.usbserial.driver.UsbSerialProber
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+    private val io = Executors.newSingleThreadExecutor().asCoroutineDispatcher() // one job on the cable at a time
+    private var link: UsbLink? = null
+    private var obd: KLineObd? = null
+    private var ds2: Ds2? = null
+    private var busy = false
+
+    private lateinit var status: TextView
+    private lateinit var results: LinearLayout
+    private lateinit var modules: LinearLayout
+    private lateinit var logView: TextView
+    private lateinit var dtr: CheckBox
+    private val logText = StringBuilder()
+
+    private val YELLOW = Color.parseColor("#FFD400")
+    private val INK = Color.parseColor("#EEF2F5")
+    private val DIM = Color.parseColor("#8A96A3")
+    private val PANEL = Color.parseColor("#14181D")
+    private val RED = Color.parseColor("#FF3B30")
+
+    companion object { const val ACTION_PERMISSION = "com.diydiag.app.USB_PERMISSION" }
+
+    private val permissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == ACTION_PERMISSION) {
+                if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect()
+                else setStatus("USB permission refused. Tap Connect cable and choose OK.")
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+        val f = IntentFilter(ACTION_PERMISSION)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(permissionReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(permissionReceiver, f)
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) connect()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) connect()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(permissionReceiver)
+        link?.close()
+        super.onDestroy()
+    }
+
+    // ---------- UI ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun text(s: String, size: Float = 16f, color: Int = INK, bold: Boolean = false) = TextView(this).apply {
+        text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.DEFAULT_BOLD
+        setPadding(0, dp(4), 0, dp(4))
+    }
+
+    private fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(this).apply {
+        text = label; isAllCaps = false; textSize = 15f
+        setTextColor(if (primary) Color.BLACK else INK)
+        setBackgroundColor(if (primary) YELLOW else PANEL)
+        minHeight = dp(48)
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(20), dp(16), dp(32)) }
+        root.addView(text("DIYDIAG", 28f, YELLOW, true))
+        status = text("Plug the cable into the car and the tablet, turn the ignition to position 2, then tap Connect cable.", 15f, DIM)
+        root.addView(status)
+        root.addView(button("Connect cable", true) { connect() })
+        dtr = CheckBox(this).apply {
+            text = "Power cable K-line with DTR (untick if nothing answers)"; setTextColor(DIM); isChecked = true
+            setOnCheckedChangeListener { _, on -> link?.setLines(on, false) }
+        }
+        root.addView(dtr)
+
+        root.addView(text("Engine (standard OBD)", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
+        root.addView(button("Read engine codes") { scan("Reading") })
+        root.addView(button("Clear engine codes") { confirmClear() })
+        root.addView(button("Rescan") { scan("Rescanning") })
+        results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(results)
+
+        root.addView(text("BMW modules (DS2)", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
+        root.addView(text("Finds which modules answer and shows their part numbers.", 14f, DIM))
+        root.addView(button("Find modules") { findModules() })
+        modules = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(modules)
+
+        root.addView(text("Log", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
+        root.addView(button("Copy log") {
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DIYDIAG log", logText))
+            setStatus("Log copied.")
+        })
+        logView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE; textSize = 11f; setTextColor(Color.parseColor("#9FD8FF"))
+            setBackgroundColor(Color.parseColor("#07090B")); setPadding(dp(8), dp(8), dp(8), dp(8)); setTextIsSelectable(true)
+        }
+        root.addView(logView)
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun setStatus(s: String) = runOnUiThread { status.text = s }
+
+    private fun log(s: String) = runOnUiThread {
+        logText.append(s).append('\n')
+        if (logText.length > 30000) logText.delete(0, logText.length - 20000)
+        logView.text = logText
+    }
+
+    private fun card(title: String, body: String, color: Int): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setBackgroundColor(PANEL); setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        addView(text(title, 18f, color, true)); addView(text(body, 14f, DIM))
+    }
+
+    // ---------- Cable ----------
+    private fun connect() {
+        if (link != null) { setStatus("Cable already connected (${link!!.chip})."); return }
+        val manager = getSystemService(USB_SERVICE) as UsbManager
+        val driver = UsbSerialProber.getDefaultProber().findAllDrivers(manager).firstOrNull()
+        if (driver == null) { setStatus("No supported cable found. Check the USB adapter and that the cable is plugged in."); return }
+        if (!manager.hasPermission(driver.device)) {
+            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_PERMISSION).setPackage(packageName), flags)
+            manager.requestPermission(driver.device, pi)
+            setStatus("Tap OK on the USB permission pop-up.")
+            return
+        }
+        val conn = manager.openDevice(driver.device)
+        if (conn == null) { setStatus("Couldn't open the cable. Unplug it, plug it back in and try again."); return }
+        try {
+            val port = driver.ports[0]
+            port.open(conn)
+            val chip = driver.javaClass.simpleName.replace("SerialDriver", "")
+            val l = UsbLink(port, chip, ::log)
+            l.setLines(dtr.isChecked, false)
+            link = l; obd = KLineObd(l, ::log); ds2 = Ds2(l, ::log)
+            setStatus("Cable connected ($chip chip). Ignition on, then Read engine codes or Find modules.")
+            log("Connected: $chip, VID %04X PID %04X".format(driver.device.vendorId, driver.device.productId))
+        } catch (e: Exception) { setStatus("Cable error: ${e.message}") }
+    }
+
+    /** Runs a job on the cable thread with the buttons locked out. */
+    private fun job(start: String, block: suspend () -> Unit) {
+        if (link == null) { setStatus("Connect the cable first."); return }
+        if (busy) return
+        busy = true; setStatus(start)
+        lifecycleScope.launch {
+            try { withContext(io) { block() } } catch (e: Exception) { setStatus("Error: ${e.message}"); log("Error: $e") }
+            busy = false
+        }
+    }
+
+    // ---------- Engine codes ----------
+    private fun scan(label: String) = job("$label… waking the engine computer (takes a few seconds)") { doScan() }
+
+    private suspend fun doScan() {
+        val o = obd!!
+        if (!o.ensure()) {
+            setStatus("The engine computer didn't answer. Check ignition is on, try the cable's switch in the other position, or untick DTR and try again.")
+            return
+        }
+        val mil = o.milStatus()
+        val stored = o.readDtcs(0x03)
+        val pending = o.readDtcs(0x07)
+        withContext(kotlinx.coroutines.Dispatchers.Main) {
+            results.removeAllViews()
+            val light = when { mil == null -> "unknown"; mil.first -> "ON"; else -> "OFF" }
+            results.addView(text("Protocol: ${o.protocol}   Check engine light: $light", 14f, DIM))
+            addGroup("Stored codes", stored, RED)
+            addGroup("Pending codes", pending, YELLOW)
+        }
+        val total = (stored?.size ?: 0) + (pending?.size ?: 0)
+        setStatus(if (total == 0) "No engine fault codes." else "$total engine code${if (total > 1) "s" else ""} found.")
+    }
+
+    private fun addGroup(title: String, codes: List<String>?, color: Int) {
+        results.addView(text(title, 17f, INK, true).apply { setPadding(0, dp(12), 0, 0) })
+        when {
+            codes == null -> results.addView(text("No answer to this request.", 14f, DIM))
+            codes.isEmpty() -> results.addView(text("None", 14f, DIM))
+            else -> codes.forEach { c -> val d = Dtc.describe(c); results.addView(card(d.code, "${d.text}\n${d.system} · ${d.origin}", color)) }
+        }
+    }
+
+    private fun confirmClear() {
+        if (link == null) { setStatus("Connect the cable first."); return }
+        AlertDialog.Builder(this)
+            .setTitle("Clear engine codes?")
+            .setMessage("This wipes stored and pending codes and their freeze-frame data, and resets the readiness monitors. The car may fail an MOT emissions check until it has been driven enough for them to complete. Engine off, ignition on.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear codes") { _, _ ->
+                job("Clearing codes…") {
+                    val o = obd!!
+                    if (!o.ensure()) { setStatus("The engine computer didn't answer."); return@job }
+                    if (!o.clear()) { setStatus("The car refused to clear codes. Engine must be off with ignition on."); return@job }
+                    log("Codes cleared")
+                    Thread.sleep(1500)
+                    doScan()
+                }
+            }.show()
+    }
+
+    // ---------- DS2 modules ----------
+    private fun findModules() = job("Looking for modules…") {
+        val d = ds2!!
+        obd?.drop()
+        d.open()
+        withContext(kotlinx.coroutines.Dispatchers.Main) { modules.removeAllViews() }
+        var found = 0
+        for ((addr, name) in Ds2.MODULES) {
+            setStatus("Asking $name…")
+            val r = d.ident(addr)
+            if (r != null) found++
+            withContext(kotlinx.coroutines.Dispatchers.Main) { modules.addView(moduleRow(addr, name, r)) }
+        }
+        setStatus(if (found == 0) "No modules answered. Try the cable's switch in the other position, or untick DTR." else "$found module${if (found > 1) "s" else ""} answered.")
+    }
+
+    private fun moduleRow(addr: Int, name: String, r: Ds2.Reply?): View {
+        val body = when {
+            r == null -> "No answer (not fitted, or it uses a different protocol)"
+            r.ok -> "Answered. Part number / ident: ${r.text.ifEmpty { r.data.hex() }}"
+            else -> "Answered: ${r.statusText}"
+        }
+        val box = card("%s  (0x%02X)".format(name, addr), body, if (r != null) YELLOW else DIM) as LinearLayout
+        if (r != null) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+            row.addView(Button(this).apply {
+                text = "Faults"; isAllCaps = false
+                setOnClickListener { job("Reading $name faults…") {
+                    ds2!!.open()
+                    val f = ds2!!.readFaults(addr)
+                    val msg = when {
+                        f == null -> "No answer."
+                        !f.ok -> "Module replied: ${f.statusText}"
+                        f.data.isEmpty() || f.data[0].u == 0 -> "No faults stored."
+                        else -> "Fault memory has data (first byte ${f.data[0].u}, often the number of faults).\nRaw: ${f.data.hex()}\nDecoding these needs this module's own fault table, which I'll add next."
+                    }
+                    runOnUiThread { AlertDialog.Builder(this@MainActivity).setTitle("$name faults").setMessage(msg).setPositiveButton("OK", null).show() }
+                    setStatus("Done.")
+                } }
+            })
+            row.addView(Button(this).apply {
+                text = "Clear"; isAllCaps = false
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Clear $name faults?")
+                        .setMessage("Wipes this module's fault memory. Engine off, ignition on.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Clear") { _, _ -> job("Clearing $name faults…") {
+                            ds2!!.open()
+                            val c = ds2!!.clearFaults(addr)
+                            setStatus(if (c?.ok == true) "$name faults cleared. Tap Faults to rescan." else "Clear failed: ${c?.statusText ?: "no answer"}")
+                        } }.show()
+                }
+            })
+            box.addView(row)
+        }
+        return box
+    }
+}
