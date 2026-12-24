@@ -1,11 +1,12 @@
 package com.diydiag.app
 
 import android.content.Context
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import org.json.JSONObject
 import java.io.File
@@ -72,7 +73,8 @@ object Updater {
     }
 
     /**
-     * Hands the APK to Android's installer. Returns false if the user first needs to
+     * Hands the APK to Android's package installer through an install session, which
+     * works reliably on Xiaomi/Redmi devices. Returns false if the user first needs to
      * allow DIYDIAG to install apps (we open that settings page for them).
      */
     fun install(ctx: Context, apk: File): Boolean {
@@ -81,9 +83,18 @@ object Updater {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return false
         }
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", apk)
-        ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        val id = installer.createSession(params)
+        installer.openSession(id).use { session ->
+            session.openWrite("DiyDiag.apk", 0, apk.length()).use { out ->
+                apk.inputStream().use { it.copyTo(out) }
+                session.fsync(out)
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+            val done = PendingIntent.getBroadcast(ctx, id, Intent(ctx, InstallReceiver::class.java), flags)
+            session.commit(done.intentSender)
+        }
         return true
     }
 }
