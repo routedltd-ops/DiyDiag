@@ -16,13 +16,13 @@ class Ds2(private val u: UsbLink, private val log: (String) -> Unit) {
 
     fun open() = u.config(9600, UsbSerialPort.PARITY_EVEN)
 
-    fun request(addr: Int, data: ByteArray): Reply? {
+    fun request(addr: Int, data: ByteArray, wait: Int = 700): Reply? {
         val len = data.size + 3
         val f = ByteArray(len)
         f[0] = addr.toByte(); f[1] = len.toByte(); data.copyInto(f, 2)
         f[len - 1] = (0 until len - 1).fold(0) { a, i -> a xor f[i].u }.toByte()
         u.send(f)
-        val head = u.read(2, 700, 100)
+        val head = u.read(2, wait, 100)
         if (head.size < 2) { log("RX (none)"); return null }
         val n = head[1].u
         if (n < 4) { log("RX bad length ${head.hex()}"); u.purge(); return null }
@@ -34,7 +34,7 @@ class Ds2(private val u: UsbLink, private val log: (String) -> Unit) {
         return Reply(all[2].u, all.copyOfRange(3, n - 1))
     }
 
-    fun ident(addr: Int) = request(addr, byteArrayOf(0x00))
+    fun ident(addr: Int, wait: Int = 700) = request(addr, byteArrayOf(0x00), wait)
     fun readFaults(addr: Int) = request(addr, byteArrayOf(0x04))
     fun clearFaults(addr: Int) = request(addr, byteArrayOf(0x05))
 

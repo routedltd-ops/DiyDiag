@@ -141,6 +141,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(text("BMW modules (DS2)", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
         root.addView(text("Finds which modules answer and shows their part numbers.", 14f, DIM))
         root.addView(button("Find modules") { findModules() })
+        root.addView(button("Scan every address (read-only, about 1 minute)") { sweepModules() })
         modules = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(modules)
 
@@ -273,6 +274,24 @@ class MainActivity : AppCompatActivity() {
             withContext(kotlinx.coroutines.Dispatchers.Main) { modules.addView(moduleRow(addr, name, r)) }
         }
         setStatus(if (found == 0) "No modules answered. Try the cable's switch in the other position, or untick DTR." else "$found module${if (found > 1) "s" else ""} answered.")
+    }
+
+    /** Asks every possible DS2 address to identify itself. Read-only, so it can't change anything. */
+    private fun sweepModules() = job("Scanning every address…") {
+        val d = ds2!!
+        obd?.drop()
+        d.open()
+        withContext(kotlinx.coroutines.Dispatchers.Main) { modules.removeAllViews() }
+        val names = Ds2.MODULES.toMap()
+        var found = 0
+        for (addr in 0..255) {
+            if (addr % 16 == 0) setStatus("Scanning address %02X of FF… %d found".format(addr, found))
+            val r = d.ident(addr, 250) ?: continue
+            found++
+            val name = names[addr] ?: "Unknown module"
+            withContext(kotlinx.coroutines.Dispatchers.Main) { modules.addView(moduleRow(addr, name, r)) }
+        }
+        setStatus("Scan finished: $found module${if (found == 1) "" else "s"} answered.")
     }
 
     private fun moduleRow(addr: Int, name: String, r: Ds2.Reply?): View {
