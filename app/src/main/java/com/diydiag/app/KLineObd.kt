@@ -173,6 +173,24 @@ class KLineObd(private val u: UsbLink, private val log: (String) -> Unit) {
         return out
     }
 
+    /** Service 01 PID 01: [A, B, C, D] = check-engine light + code count, and readiness monitors. */
+    fun status01(): IntArray? {
+        val f = request(byteArrayOf(0x01, 0x01))?.firstOrNull { it.size >= 6 && it[0].u == 0x41 && it[1].u == 0x01 } ?: return null
+        return intArrayOf(f[2].u, f[3].u, f[4].u, f[5].u)
+    }
+
+    /** Freeze frame (service 02, frame 0): a reading saved at the moment a fault was logged. */
+    fun readFreeze(pid: Int, n: Int): IntArray? {
+        u.send(frame(byteArrayOf(0x02, pid.toByte(), 0x00)))
+        val want = 3 + 3 + n + 1
+        val raw = u.read(want, 300, 60)
+        Thread.sleep(55)
+        if (raw.size < want) return null
+        if (!sumOk(raw, 0, want) || raw[3].u != 0x42 || raw[4].u != pid) { u.purge(); return null }
+        last = System.currentTimeMillis()
+        return IntArray(n) { raw[6 + it].u }
+    }
+
     /** Service 04: clears stored and pending codes, freeze frames and readiness monitors. */
     fun clear(): Boolean = request(byteArrayOf(0x04))?.any { it.isNotEmpty() && it[0].u == 0x44 } == true
 }
