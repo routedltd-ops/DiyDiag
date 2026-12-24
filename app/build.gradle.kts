@@ -10,8 +10,21 @@ android {
         applicationId = "com.diydiag.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        // Each cloud build gets a higher number so the app can tell when an update exists
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionName = "0.1." + versionCode
+    }
+    // One fixed key, so every new build installs over the old one
+    signingConfigs {
+        create("shared") {
+            storeFile = file("diydiag.keystore")
+            storePassword = "diydiag"
+            keyAlias = "diydiag"
+            keyPassword = "diydiag"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("shared") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

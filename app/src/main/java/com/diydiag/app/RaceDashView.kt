@@ -29,7 +29,7 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx) {
     private val RPM_MAX = 7000.0
     private val GEARS = doubleArrayOf(4.23, 2.52, 1.66, 1.22, 1.00) // gearbox ratios
     private val FINAL_DRIVE = 3.38
-    private val TYRE_CIRC_M = 1.95          // 205/55 R16
+    private val TYRE_CIRC_M = 1.99          // factory tyre size the car calculates speed from
 
     // ---- live state (written from the cable thread) ----
     private val values = ConcurrentHashMap<Int, Double>()
@@ -68,27 +68,65 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx) {
 
     fun setPids(list: List<Pid>) { pids = list; postInvalidate() }
 
+    // ---- gear / shift tracking ----
+    @Volatile var shifting = false; private set   // clutch in, revs don't match a gear
+    @Volatile private var shownGear = "N"
+    @Volatile private var holding = false
+    private var lastGear = -1
+    private var shiftSince = 0L
+    private var shiftFrom = -1
+    private var shiftPeak = 0.0
+    @Volatile private var badge: String? = null
+    @Volatile private var badgeColor = 0
+    @Volatile private var badgeUntil = 0L
+
     fun update(p: Pid, v: Double) {
         values[p.code] = v
-        if (p.code == Pids.RPM.code) updates++
+        if (p.code == Pids.RPM.code) { updates++; trackGear(v, values[Pids.SPEED.code] ?: 0.0) }
         postInvalidate()
     }
 
-    private fun flashOn() = (System.currentTimeMillis() / 90) % 2 == 0L
+    private fun mphPer1000(g: Int) = 1000 / (GEARS[g] * FINAL_DRIVE) * TYRE_CIRC_M * 60 / 1000 * 0.621371
 
-    /** Estimated gear from the speed/rpm ratio. "N" when stopped, "-" with the clutch in. */
-    private fun gear(rpm: Double, mph: Double): String {
-        if (mph < 2) return "N"
-        if (rpm < 600) return "-"
+    /** -2 stopped, -1 revs don't match any gear (clutch in), else gear index. */
+    private fun gearIndex(rpm: Double, mph: Double): Int {
+        if (mph < 2) return -2
+        if (rpm < 600) return -1
         val actual = mph / rpm * 1000
         var best = -1; var err = 1.0
-        for (i in GEARS.indices) {
-            val expect = 1000 / (GEARS[i] * FINAL_DRIVE) * TYRE_CIRC_M * 60 / 1000 * 0.621371
-            val e = abs(actual - expect) / expect
-            if (e < err) { err = e; best = i }
-        }
-        return if (err < 0.12) (best + 1).toString() else "-"
+        for (i in GEARS.indices) { val e = abs(actual - mphPer1000(i)) / mphPer1000(i); if (e < err) { err = e; best = i } }
+        return if (err < 0.08) best else -1
     }
+
+    /** Holds the gear through a shift and judges the blip on downshifts. */
+    private fun trackGear(rpm: Double, mph: Double) {
+        val now = System.currentTimeMillis()
+        when (val g = gearIndex(rpm, mph)) {
+            -2 -> { shownGear = "N"; holding = false; shiftSince = 0; lastGear = -1 }
+            -1 -> {
+                if (shiftSince == 0L) { shiftSince = now; shiftFrom = lastGear; shiftPeak = rpm } else shiftPeak = max(shiftPeak, rpm)
+                holding = true
+                shownGear = if (lastGear >= 0 && now - shiftSince < 2500) (lastGear + 1).toString() else "-"
+            }
+            else -> {
+                if (shiftSince != 0L && shiftFrom >= 0 && g < shiftFrom) {
+                    // Downshift finished: compare the blip with the revs the lower gear needed
+                    val target = mph / mphPer1000(g) * 1000
+                    val diff = shiftPeak - target
+                    when {
+                        abs(diff) <= 200 -> { badge = "MATCHED"; badgeColor = GREEN }
+                        diff < 0 -> { badge = "LOW %d".format(diff.toInt()); badgeColor = YELLOW }
+                        else -> { badge = "HIGH +%d".format(diff.toInt()); badgeColor = RED }
+                    }
+                    badgeUntil = now + 2500
+                }
+                shiftSince = 0; holding = false; lastGear = g; shownGear = (g + 1).toString()
+            }
+        }
+        shifting = shiftSince != 0L && now - shiftSince < 1500
+    }
+
+    private fun flashOn() = (System.currentTimeMillis() / 90) % 2 == 0L
 
     private fun trackStats(mph: Double, rpm: Double) {
         peakRpm = max(peakRpm, rpm); topSpeed = max(topSpeed, mph)
@@ -164,9 +202,18 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx) {
         // Gear, speed, rpm
         val cx = w / 2
         num.textAlign = Paint.Align.CENTER
-        num.color = if (shift && flashOn()) RED else YELLOW
+        num.color = if (shift && flashOn()) RED else if (holding) Color.argb(140, 255, 212, 0) else YELLOW
         num.textSize = h * 0.36f
-        c.drawText(gear(rpm, mph), cx, midT + (midB - midT) * 0.62f, num)
+        c.drawText(shownGear, cx, midT + (midB - midT) * 0.62f, num)
+        // Rev-match result after a downshift
+        val b = badge
+        if (b != null && System.currentTimeMillis() < badgeUntil) {
+            txt.textSize = h * 0.045f; txt.textAlign = Paint.Align.CENTER
+            val bw = txt.measureText(b) / 2 + h * 0.03f
+            fill.color = badgeColor; r.set(cx - bw, midT + (midB - midT) * 0.66f, cx + bw, midT + (midB - midT) * 0.78f)
+            c.drawRoundRect(r, 10f, 10f, fill)
+            txt.color = Color.BLACK; c.drawText(b, cx, r.bottom - (r.height() - h * 0.033f) / 2, txt)
+        }
         num.color = INK; num.textSize = h * 0.10f
         c.drawText("%d".format(shownSpeed.toInt()), cx - w * 0.06f, midB, num)
         txt.textSize = h * 0.035f; txt.color = DIM; txt.textAlign = Paint.Align.LEFT

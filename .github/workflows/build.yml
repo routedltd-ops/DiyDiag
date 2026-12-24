@@ -1,5 +1,7 @@
 name: Build APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -9,13 +11,35 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Makes one signing key the first time and saves it in the repo,
+      # so every later build installs over the previous one
+      - name: Create signing key once
+        run: |
+          if [ ! -f app/diydiag.keystore ]; then
+            keytool -genkeypair -keystore app/diydiag.keystore -storepass diydiag -keypass diydiag -alias diydiag -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DIYDIAG" -noprompt
+            git config user.name "diydiag-build"
+            git config user.email "build@users.noreply.github.com"
+            git add app/diydiag.keystore
+            git commit -m "Add fixed signing key"
+            git push
+          fi
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
       - name: Point Gradle at the Android SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
       - run: gradle assembleDebug --stacktrace
+      - name: Name the APK
+        run: cp app/build/outputs/apk/debug/*.apk DiyDiag.apk
       - uses: actions/upload-artifact@v4
         with:
           name: DiyDiag-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: DiyDiag.apk
+      # Publishes the build as a release; the app's Update button downloads from here
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: ${{ github.event.head_commit.message }}
+          files: DiyDiag.apk
+          make_latest: true

@@ -47,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private var busy = false
 
     private lateinit var status: TextView
+    private lateinit var updateText: TextView
+    private lateinit var updateBtn: Button
+    private var pending: Updater.Release? = null
     private lateinit var results: LinearLayout
     private lateinit var modules: LinearLayout
     private lateinit var logView: TextView
@@ -77,6 +80,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(permissionReceiver, f, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(permissionReceiver, f)
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) connect()
+        checkUpdate(false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -110,6 +114,10 @@ class MainActivity : AppCompatActivity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(20), dp(16), dp(32)) }
         root.addView(text("DIYDIAG", 28f, YELLOW, true))
+        updateText = text("Build ${Updater.installedBuild(this)}", 13f, DIM)
+        root.addView(updateText)
+        updateBtn = button("Check for updates") { checkUpdate(true) }
+        root.addView(updateBtn)
         status = text("Plug the cable into the car and the tablet, turn the ignition to position 2, then tap Connect cable.", 15f, DIM)
         root.addView(status)
         root.addView(button("Connect cable", true) { connect() })
@@ -308,6 +316,42 @@ class MainActivity : AppCompatActivity() {
         }
         return box
     }
+    // ---------- Updates ----------
+    private fun checkUpdate(userAsked: Boolean) {
+        pending?.let { if (userAsked) { installUpdate(it); return } }
+        updateBtn.isEnabled = false
+        if (userAsked) updateText.text = "Checking for updates…"
+        lifecycleScope.launch {
+            val mine = Updater.installedBuild(this@MainActivity)
+            val r = try { withContext(kotlinx.coroutines.Dispatchers.IO) { Updater.latest() } } catch (e: Exception) { null }
+            updateBtn.isEnabled = true
+            when {
+                r == null -> if (userAsked) updateText.text = "Build $mine. Couldn't reach GitHub, check the internet connection."
+                r.build > mine -> {
+                    pending = r
+                    updateText.text = "Build $mine. Build ${r.build} is ready: ${r.notes.lineSequence().firstOrNull().orEmpty()}"
+                    updateBtn.text = "Update to build ${r.build}"
+                    updateBtn.setBackgroundColor(YELLOW); updateBtn.setTextColor(Color.BLACK)
+                }
+                else -> updateText.text = "Build $mine. You're up to date."
+            }
+        }
+    }
+
+    private fun installUpdate(r: Updater.Release) {
+        updateBtn.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val apk = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    Updater.download(this@MainActivity, r.apkUrl) { pct -> runOnUiThread { updateText.text = "Downloading build ${r.build}… $pct%" } }
+                }
+                if (Updater.install(this@MainActivity, apk)) updateText.text = "Tap Install on the next screen."
+                else updateText.text = "Allow DIYDIAG to install apps, come back, then tap Update again."
+            } catch (e: Exception) { updateText.text = "Update failed: ${e.message}" }
+            updateBtn.isEnabled = true
+        }
+    }
+
     // ---------- Race screen ----------
     private var raceJob: Job? = null
     private var dash: RaceDashView? = null
@@ -357,6 +401,7 @@ class MainActivity : AppCompatActivity() {
         while (coroutineContext.isActive) {
             val rpm = o.readPid(Pids.RPM.code, 2)
             if (rpm != null) { v.update(Pids.RPM, Pids.RPM.f(rpm)); fails = 0 } else fails++
+            if (v.shifting) { i++; continue } // clutch in: only read RPM so we catch the blip
             if (i % 2 == 0) o.readPid(Pids.SPEED.code, 1)?.let { v.update(Pids.SPEED, Pids.SPEED.f(it)) }
             if (others.isNotEmpty()) { val p = others[i % others.size]; o.readPid(p.code, p.n)?.let { v.update(p, p.f(it)) } }
             if (fails >= 5) {
