@@ -144,6 +144,35 @@ class KLineObd(private val u: UsbLink, private val log: (String) -> Unit) {
         return Pair(f[2].u and 0x80 != 0, f[2].u and 0x7F)
     }
 
+    /**
+     * Fast single live-data read. We know exactly how long the reply is, so we stop
+     * reading the moment it's complete instead of waiting for the line to go quiet.
+     * Returns the n data bytes, or null.
+     */
+    fun readPid(pid: Int, n: Int): IntArray? {
+        u.send(frame(byteArrayOf(0x01, pid.toByte())))
+        val want = 3 + 2 + n + 1
+        val raw = u.read(want, 300, 60)
+        Thread.sleep(55) // minimum gap the ECU needs before the next request
+        if (raw.size < want) return null
+        if (!sumOk(raw, 0, want) || raw[3].u != 0x41 || raw[4].u != pid) { u.purge(); return null }
+        last = System.currentTimeMillis()
+        return IntArray(n) { raw[5 + it].u }
+    }
+
+    /** Which live-data PIDs this car supports (reads the 00/20/40 bitmasks). Empty if it won't say. */
+    fun supportedPids(): Set<Int> {
+        val out = HashSet<Int>()
+        var base = 0
+        while (base <= 0x40) {
+            val r = readPid(base, 4) ?: break
+            for (i in 0 until 32) if (r[i / 8] and (0x80 shr (i % 8)) != 0) out.add(base + i + 1)
+            if (base + 0x20 !in out) break
+            base += 0x20
+        }
+        return out
+    }
+
     /** Service 04: clears stored and pending codes, freeze frames and readiness monitors. */
     fun clear(): Boolean = request(byteArrayOf(0x04))?.any { it.isNotEmpty() && it[0].u == 0x44 } == true
 }

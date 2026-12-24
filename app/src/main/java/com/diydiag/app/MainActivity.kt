@@ -1,6 +1,17 @@
 package com.diydiag.app
 
 import android.app.AlertDialog
+import android.content.pm.ActivityInfo
+import android.view.ViewGroup
+import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
+import kotlin.math.sin
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -107,6 +118,10 @@ class MainActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, on -> link?.setLines(on, false) }
         }
         root.addView(dtr)
+
+        root.addView(text("Live data", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
+        root.addView(button("Race screen (live)", true) { openRace(false) })
+        root.addView(button("Race screen demo (no car needed)") { openRace(true) })
 
         root.addView(text("Engine (standard OBD)", 20f, INK, true).apply { setPadding(0, dp(20), 0, 0) })
         root.addView(button("Read engine codes") { scan("Reading") })
@@ -293,4 +308,91 @@ class MainActivity : AppCompatActivity() {
         }
         return box
     }
+    // ---------- Race screen ----------
+    private var raceJob: Job? = null
+    private var dash: RaceDashView? = null
+
+    private fun openRace(demo: Boolean) {
+        if (!demo && link == null) { setStatus("Connect the cable first, or try the demo."); return }
+        if (busy || dash != null) return
+        val v = RaceDashView(this) { closeRace() }
+        dash = v
+        addContentView(v, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        WindowCompat.getInsetsController(window, v).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        busy = true
+        raceJob = lifecycleScope.launch(io) {
+            try { if (demo) runDemo(v) else runLive(v) }
+            catch (e: Exception) { if (e !is kotlinx.coroutines.CancellationException) { log("Race screen error: $e"); v.message = "Error: ${e.message}" } }
+        }
+    }
+
+    private fun closeRace() {
+        raceJob?.cancel(); raceJob = null
+        dash?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        dash = null; busy = false
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() { if (dash != null) closeRace() else super.onBackPressed() }
+
+    private suspend fun runLive(v: RaceDashView) {
+        val o = obd!!
+        v.message = "Waking the engine computer…"
+        if (!o.ensure()) { v.message = "The engine computer didn't answer"; return }
+        v.message = "Finding what your car can report…"
+        val sup = o.supportedPids()
+        log("Supported PIDs: " + sup.sorted().joinToString(" ") { "%02X".format(it) })
+        val others = Pids.OTHERS.filter { sup.isEmpty() || it.code in sup }
+        v.setPids(others)
+        v.message = null
+        var i = 0; var fails = 0
+        while (coroutineContext.isActive) {
+            val rpm = o.readPid(Pids.RPM.code, 2)
+            if (rpm != null) { v.update(Pids.RPM, Pids.RPM.f(rpm)); fails = 0 } else fails++
+            if (i % 2 == 0) o.readPid(Pids.SPEED.code, 1)?.let { v.update(Pids.SPEED, Pids.SPEED.f(it)) }
+            if (others.isNotEmpty()) { val p = others[i % others.size]; o.readPid(p.code, p.n)?.let { v.update(p, p.f(it)) } }
+            if (fails >= 5) {
+                v.message = "Connection lost, reconnecting…"
+                o.drop()
+                if (o.ensure()) { v.message = null; fails = 0 } else delay(1000)
+            }
+            i++
+        }
+    }
+
+    /** Pretend drive so the screen can be tried without the car. */
+    private suspend fun runDemo(v: RaceDashView) {
+        v.setPids(Pids.OTHERS)
+        val ratios = doubleArrayOf(4.23, 2.52, 1.66, 1.22, 1.00)
+        var mph = 0.0; var g = 0; var t = 0.0; var phase = 0; var phaseT = 0.0
+        var cool = 40.0; var oil = 35.0
+        while (coroutineContext.isActive) {
+            val dt = 0.033; t += dt; phaseT += dt
+            if (phaseT > (if (phase == 0) 9.0 else 4.0)) { phase = (phase + 1) % 3; phaseT = 0.0 }
+            val thr = when (phase) { 0 -> 100.0; 1 -> 25.0; else -> 0.0 }
+            mph = (mph + when (phase) { 0 -> 9.0 / (g + 1.5); 1 -> 0.2; else -> -5.0 } * dt * 2.2).coerceIn(0.0, 130.0)
+            var rpm = mph / (1000 / (ratios[g] * 3.38) * 1.95 * 60 / 1000 * 0.621371) * 1000
+            if (rpm > 6300 && g < 4) g++
+            if (rpm < 2000 && g > 0) g--
+            rpm = (mph / (1000 / (ratios[g] * 3.38) * 1.95 * 60 / 1000 * 0.621371) * 1000).coerceAtLeast(800.0)
+            cool += (92 - cool) * 0.004; oil += (102 - oil) * 0.002
+            val load = thr * 0.8 + rpm / 6500 * 15
+            fun put(code: Int, value: Double) { Pids.OTHERS.firstOrNull { it.code == code }?.let { v.update(it, value) } }
+            v.update(Pids.RPM, rpm); v.update(Pids.SPEED, mph)
+            put(0x05, cool); put(0x11, thr); put(0x04, load); put(0x0F, 22 - mph * 0.03); put(0x5C, oil)
+            put(0x42, 14.1 + sin(t) * 0.05); put(0x0E, 30 - load * 0.2); put(0x10, 3 + rpm / 6500 * load * 1.1)
+            put(0x06, sin(t * 3) * 3); put(0x07, 4.7); put(0x14, 0.45 + sin(t * 8) * 0.4); put(0x15, 0.7)
+            put(0x0B, 30 + load * 0.7); put(0x46, 8.0); put(0x33, 101.0); put(0x2F, 64.0); put(0x1F, t)
+            delay(33)
+        }
+    }
+
 }
