@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private var link: UsbLink? = null
     private var obd: KLineObd? = null
     private var ds2: Ds2? = null
+    private var kwp: BmwKwp? = null
     private var busy = false
 
     private lateinit var status: TextView
@@ -142,6 +143,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(text("Finds which modules answer and shows their part numbers.", 14f, DIM))
         root.addView(button("Find modules") { findModules() })
         root.addView(button("Scan every address (read-only, about 1 minute)") { sweepModules() })
+        root.addView(button("Engine computer (N42, KWP2000, experimental)") { readDme() })
         modules = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(modules)
 
@@ -193,7 +195,7 @@ class MainActivity : AppCompatActivity() {
             val chip = driver.javaClass.simpleName.replace("SerialDriver", "")
             val l = UsbLink(port, chip, ::log)
             l.setLines(dtr.isChecked, false)
-            link = l; obd = KLineObd(l, ::log); ds2 = Ds2(l, ::log)
+            link = l; obd = KLineObd(l, ::log); ds2 = Ds2(l, ::log); kwp = BmwKwp(l, ::log)
             setStatus("Cable connected ($chip chip). Ignition on, then Read engine codes or Find modules.")
             log("Connected: $chip, VID %04X PID %04X".format(driver.device.vendorId, driver.device.productId))
         } catch (e: Exception) { setStatus("Cable error: ${e.message}") }
@@ -263,7 +265,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- DS2 modules ----------
     private fun findModules() = job("Looking for modules…") {
         val d = ds2!!
-        obd?.drop()
+        obd?.drop(); kwp?.drop()
         d.open()
         withContext(kotlinx.coroutines.Dispatchers.Main) { modules.removeAllViews() }
         var found = 0
@@ -276,10 +278,50 @@ class MainActivity : AppCompatActivity() {
         setStatus(if (found == 0) "No modules answered. Try the cable's switch in the other position, or untick DTR." else "$found module${if (found > 1) "s" else ""} answered.")
     }
 
+    /** N42 engine computer over KWP2000: part numbers, BMW fault codes, clear. */
+    private fun readDme() = job("Connecting to the engine computer over KWP2000…") {
+        val k = kwp!!
+        obd?.drop()
+        if (!k.ensure()) {
+            setStatus("The engine computer didn't answer over KWP2000. Copy the log and send it to me.")
+            return@job
+        }
+        val id = k.ident()
+        val faults = k.readFaults()
+        withContext(kotlinx.coroutines.Dispatchers.Main) {
+            modules.removeAllViews()
+            val body = StringBuilder("Ident: ${id ?: "no answer"}\n")
+            when {
+                faults == null -> body.append("Fault memory: no answer")
+                faults.isEmpty() -> body.append("Fault memory: no faults stored")
+                else -> {
+                    body.append("${faults.size} BMW fault code${if (faults.size > 1) "s" else ""}:\n")
+                    faults.forEach { (code, st) -> body.append("  $code  (status %02X)\n".format(st)) }
+                    body.append("These are BMW's own codes. Descriptions come next, once we know your DME version.")
+                }
+            }
+            val box = card("DME (engine) – KWP2000", body.toString(), YELLOW) as LinearLayout
+            box.addView(Button(this@MainActivity).apply {
+                text = "Clear engine faults"; isAllCaps = false
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Clear engine faults?")
+                        .setMessage("Wipes the engine computer's fault memory and resets readiness monitors. Engine off, ignition on.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Clear") { _, _ -> job("Clearing engine faults…") {
+                            val ok = kwp!!.ensure() && kwp!!.clear()
+                            setStatus(if (ok) "Engine faults cleared. Tap Engine computer again to rescan." else "Clear failed. Copy the log and send it to me.")
+                        } }.show()
+                }
+            })
+            modules.addView(box)
+        }
+        setStatus("Engine computer read.")
+    }
+
     /** Asks every possible DS2 address to identify itself. Read-only, so it can't change anything. */
     private fun sweepModules() = job("Scanning every address…") {
         val d = ds2!!
-        obd?.drop()
+        obd?.drop(); kwp?.drop()
         d.open()
         withContext(kotlinx.coroutines.Dispatchers.Main) { modules.removeAllViews() }
         val names = Ds2.MODULES.toMap()
