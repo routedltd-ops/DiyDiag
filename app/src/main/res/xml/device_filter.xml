@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CH340 / CH341 (your cable) -->
+    <usb-device vendor-id="6790" product-id="29987" />
+    <usb-device vendor-id="6790" product-id="21795" />
+    <!-- FTDI FT232R (genuine K+DCAN cables) -->
+    <usb-device vendor-id="1027" product-id="24577" />
+</resources>
