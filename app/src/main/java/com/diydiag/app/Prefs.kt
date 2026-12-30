@@ -26,7 +26,8 @@ data class CarProfile(
         // Typical figures for the 2001-2007 Impreza; check against the actual car and long-press to edit
         val WRX_5MT = CarProfile("Subaru Impreza WRX (2001-07) 5-speed", doubleArrayOf(3.454, 1.947, 1.296, 0.972, 0.738), 3.9, "215/45R17", 6500, 7000)
         val STI_6MT = CarProfile("Subaru Impreza STI (2001-07) 6-speed", doubleArrayOf(3.636, 2.375, 1.761, 1.346, 0.971, 0.756), 3.9, "225/45R17", 6800, 7500)
-        val PRESETS = listOf(E46_316I, WRX_5MT, STI_6MT)
+        val GC8_UK = CarProfile("Subaru Impreza Turbo 2000 (GC8, UK) 5-speed", doubleArrayOf(3.454, 1.947, 1.366, 0.972, 0.738), 3.9, "205/50R16", 6500, 7000)
+        val PRESETS = listOf(E46_316I, GC8_UK, WRX_5MT, STI_6MT)
     }
 }
 
