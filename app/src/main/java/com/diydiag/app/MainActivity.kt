@@ -846,13 +846,18 @@ class MainActivity : AppCompatActivity() {
         v.setPids(others)
         startLogger(others)
         v.message = null
+        // Turbo cars: read manifold pressure every loop so the boost reading keeps up
+        val mapPid = Pids.OTHERS.first { it.code == 0x0B }
+        val fastBoost = 0x0B in sup
+        val rotate = if (fastBoost) others.filter { it.code != 0x0B } else others
         var i = 0; var fails = 0; var lastRow = 0L
         while (coroutineContext.isActive) {
             val rpm = o.readPid(Pids.RPM.code, 2)
             if (rpm != null) { push(v, Pids.RPM, Pids.RPM.f(rpm)); fails = 0 } else fails++
             if (!v.shifting) {
                 if (i % 2 == 0) o.readPid(Pids.SPEED.code, 1)?.let { push(v, Pids.SPEED, Pids.SPEED.f(it)) }
-                if (others.isNotEmpty()) { val p = others[i % others.size]; o.readPid(p.code, p.n)?.let { push(v, p, p.f(it)) } }
+                if (fastBoost) o.readPid(0x0B, 1)?.let { push(v, mapPid, mapPid.f(it)) }
+                if (rotate.isNotEmpty()) { val p = rotate[i % rotate.size]; o.readPid(p.code, p.n)?.let { push(v, p, p.f(it)) } }
             }
             val now = System.currentTimeMillis()
             if (logger != null && now - lastRow >= 250) { logger?.row(live); lastRow = now }
@@ -869,16 +874,19 @@ class MainActivity : AppCompatActivity() {
     private suspend fun runDemo(v: RaceDashView) {
         v.setPids(Pids.OTHERS)
         startLogger(Pids.OTHERS)
-        val ratios = doubleArrayOf(4.23, 2.52, 1.66, 1.22, 1.00)
+        val prof = Prefs.active(this)
+        val ratios = prof.gears
+        val turbo = prof.name.contains("WRX") || prof.name.contains("STI") || prof.name.contains("turbo", true)
+        val top = ratios.size - 1
         var mph = 0.0; var g = 0; var t = 0.0; var phase = 0; var phaseT = 0.0
         var cool = 40.0; var oil = 35.0; var lastRow = 0L
-        fun perK(gear: Int) = 1000 / (ratios[gear] * 3.38) * 1.99 * 60 / 1000 * 0.621371
+        fun perK(gear: Int) = 1000 / (ratios[gear] * prof.finalDrive) * prof.tyreCirc * 60 / 1000 * 0.621371
         while (coroutineContext.isActive) {
             val dt = 0.033; t += dt; phaseT += dt
             if (phaseT > (if (phase == 0) 9.0 else 4.0)) { phase = (phase + 1) % 3; phaseT = 0.0 }
             val thr = when (phase) { 0 -> 100.0; 1 -> 25.0; else -> 0.0 }
             mph = (mph + when (phase) { 0 -> 9.0 / (g + 1.5); 1 -> 0.2; else -> -5.0 } * dt * 2.2).coerceIn(0.0, 130.0)
-            if (mph / perK(g) * 1000 > 6300 && g < 4) g++
+            if (mph / perK(g) * 1000 > prof.shiftRpm + 100 && g < top) g++
             if (mph / perK(g) * 1000 < 2000 && g > 0) g--
             val rpm = (mph / perK(g) * 1000).coerceAtLeast(800.0)
             cool += (92 - cool) * 0.004; oil += (102 - oil) * 0.002
@@ -888,7 +896,7 @@ class MainActivity : AppCompatActivity() {
             put(0x05, cool); put(0x11, thr); put(0x04, load); put(0x0F, 22 - mph * 0.03); put(0x5C, oil)
             put(0x42, 14.1 + sin(t) * 0.05); put(0x0E, 30 - load * 0.2); put(0x10, 3 + rpm / 6500 * load * 1.1)
             put(0x06, sin(t * 3) * 3); put(0x07, 4.7); put(0x14, 0.45 + sin(t * 8) * 0.4); put(0x15, 0.7)
-            put(0x0B, 30 + load * 0.7); put(0x46, 8.0); put(0x33, 101.0); put(0x2F, 64.0); put(0x1F, t)
+            put(0x0B, if (turbo) (if (thr > 80 && rpm > 3000) 100 + load * 1.25 else 35 + load * 0.6) else 30 + load * 0.7); put(0x46, 8.0); put(0x33, 101.0); put(0x2F, 64.0); put(0x1F, t)
             val now = System.currentTimeMillis()
             if (logger != null && now - lastRow >= 250) { logger?.row(live); lastRow = now }
             delay(33)

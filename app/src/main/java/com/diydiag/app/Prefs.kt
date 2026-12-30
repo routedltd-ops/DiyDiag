@@ -23,6 +23,10 @@ data class CarProfile(
                 o.getString("tyre"), o.getInt("shift"), o.getInt("red"))
         }
         val E46_316I = CarProfile("BMW E46 316i (N42) manual", doubleArrayOf(4.23, 2.52, 1.66, 1.22, 1.00), 3.38, "195/65R15", 6200, 6500)
+        // Typical figures for the 2001-2007 Impreza; check against the actual car and long-press to edit
+        val WRX_5MT = CarProfile("Subaru Impreza WRX (2001-07) 5-speed", doubleArrayOf(3.454, 1.947, 1.296, 0.972, 0.738), 3.9, "215/45R17", 6500, 7000)
+        val STI_6MT = CarProfile("Subaru Impreza STI (2001-07) 6-speed", doubleArrayOf(3.636, 2.375, 1.761, 1.346, 0.971, 0.756), 3.9, "225/45R17", 6800, 7500)
+        val PRESETS = listOf(E46_316I, WRX_5MT, STI_6MT)
     }
 }
 
@@ -38,12 +42,12 @@ fun tyreCircumference(s: String): Double {
 object Prefs {
     private fun sp(c: Context) = c.getSharedPreferences("diydiag", Context.MODE_PRIVATE)
 
+    /** Your saved cars, plus any built-in presets you don't already have. */
     fun profiles(c: Context): List<CarProfile> {
-        val s = sp(c).getString("profiles", null) ?: return listOf(CarProfile.E46_316I)
-        return try {
-            val a = JSONArray(s)
-            (0 until a.length()).map { CarProfile.fromJson(a.getJSONObject(it)) }.ifEmpty { listOf(CarProfile.E46_316I) }
-        } catch (e: Exception) { listOf(CarProfile.E46_316I) }
+        val saved = sp(c).getString("profiles", null)?.let { s ->
+            try { val a = JSONArray(s); (0 until a.length()).map { CarProfile.fromJson(a.getJSONObject(it)) } } catch (e: Exception) { null }
+        } ?: emptyList()
+        return saved + CarProfile.PRESETS.filter { p -> saved.none { it.name == p.name } }
     }
     fun saveProfiles(c: Context, list: List<CarProfile>) {
         val a = JSONArray(); list.forEach { a.put(it.toJson()) }
