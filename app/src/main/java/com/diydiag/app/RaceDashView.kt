@@ -146,6 +146,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
     }
 
     override fun onDetachedFromWindow() {
+        setMaxBrightness(false)
         sm.unregisterListener(this)
         tone?.release(); tone = null
         super.onDetachedFromWindow()
@@ -339,6 +340,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
             4 -> drawDrift(c, w, h, pad, mph)
             else -> drawHud(c, w, h, rpm)
         }
+        if ((mode == 5) != hudBright) { hudBright = mode == 5; setMaxBrightness(hudBright) }
         drawWarnings(c, w, h)
         message?.let {
             fill.color = Color.argb(225, 11, 13, 16); c.drawRect(0f, 0f, w, h, fill)
@@ -609,20 +611,36 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
     }
 
     // ---------------- screen 5: head-up display (mirrored for the windscreen) ----------------
+    private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); style = Paint.Style.FILL_AND_STROKE
+        strokeJoin = Paint.Join.ROUND; color = Color.WHITE
+    }
+
+    /** Forces the screen to full brightness while the HUD is showing. */
+    private fun setMaxBrightness(on: Boolean) {
+        val act = context as? android.app.Activity ?: return
+        val lp = act.window.attributes
+        lp.screenBrightness = if (on) 1f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        act.window.attributes = lp
+    }
+    private var hudBright = false
+
     private fun drawHud(c: Canvas, w: Float, h: Float, rpm: Double) {
         fill.color = Color.BLACK; c.drawRect(0f, h * 0.2f, w, h, fill)
         c.save(); if (hudVertical) c.scale(1f, -1f, w / 2, (h * 0.2f + h) / 2) else c.scale(-1f, 1f, w / 2, h / 2)
-        val hudGreen = Color.parseColor("#3DFF7A")
-        num.textAlign = Paint.Align.CENTER; num.color = hudGreen; num.textSize = h * 0.42f
-        c.drawText("%d".format(shownSpeed.toInt()), w * 0.42f, h * 0.7f, num)
-        num.textSize = h * 0.28f; num.color = if (rpm >= shiftRpm && flashOn()) RED else Color.WHITE
-        c.drawText(shownGear, w * 0.82f, h * 0.66f, num)
+        // pure white with a thick outline: the brightest a screen can show, and fat strokes reflect best
+        val shift = rpm >= shiftRpm
+        hudPaint.textAlign = Paint.Align.CENTER
+        hudPaint.color = Color.WHITE; hudPaint.textSize = h * 0.46f; hudPaint.strokeWidth = h * 0.012f
+        c.drawText("%d".format(shownSpeed.toInt()), w * 0.42f, h * 0.74f, hudPaint)
+        hudPaint.color = if (shift && flashOn()) Color.RED else Color.WHITE; hudPaint.textSize = h * 0.32f
+        c.drawText(shownGear, w * 0.84f, h * 0.68f, hudPaint)
         val fr = (shownRpm / RPM_MAX).coerceIn(0.0, 1.0).toFloat()
-        fill.color = if (rpm >= shiftRpm) RED else hudGreen
-        r.set(w * 0.1f, h * 0.82f, w * 0.1f + w * 0.8f * fr, h * 0.88f); c.drawRect(r, fill)
+        fill.color = if (shift) Color.RED else Color.WHITE
+        r.set(w * 0.08f, h * 0.83f, w * 0.08f + w * 0.84f * fr, h * 0.92f); c.drawRect(r, fill)
         c.restore()
         txt.textAlign = Paint.Align.CENTER; txt.color = DIM; txt.textSize = h * 0.028f
-        c.drawText("Tap the screen to flip the HUD the other way · max brightness · best at night", w / 2, h * 0.215f, txt)
+        c.drawText("Tap the screen to flip the HUD the other way · best at night", w / 2, h * 0.215f, txt)
     }
 
     private fun drawWarnings(c: Canvas, w: Float, h: Float) {
