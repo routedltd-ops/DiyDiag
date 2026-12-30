@@ -31,15 +31,15 @@ import kotlin.math.min
  * drives the G-meter. Everything is smoothed and redrawn every frame.
  */
 @SuppressLint("ViewConstructor")
-class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), SensorEventListener {
+class RaceDashView(ctx: Context, private val profile: CarProfile, private val speak: (String) -> Unit, private val onExit: () -> Unit) : View(ctx), SensorEventListener {
     // ---- settings for a 2003 316i manual (change for other cars) ----
-    private val SHIFT_POINTS = intArrayOf(5800, 6000, 6200, 6400, 6500)
+    private val SHIFT_POINTS = intArrayOf(profile.shiftRpm - 400, profile.shiftRpm - 200, profile.shiftRpm, profile.shiftRpm + 200, profile.redline)
     private var shiftIdx = 2
     private val shiftRpm get() = SHIFT_POINTS[shiftIdx].toDouble()
-    private val RPM_MAX = 7000.0
-    private val GEARS = doubleArrayOf(4.23, 2.52, 1.66, 1.22, 1.00) // gearbox ratios
-    private val FINAL_DRIVE = 3.38
-    private val TYRE_CIRC_M = 1.99          // factory tyre size the car calculates speed from
+    private val RPM_MAX = (Math.ceil((profile.redline + 500) / 1000.0) * 1000)
+    private val GEARS = profile.gears
+    private val FINAL_DRIVE = profile.finalDrive
+    private val TYRE_CIRC_M = profile.tyreCirc
     private val LAUNCH_LO = 2800.0; private val LAUNCH_HI = 3500.0
 
     // ---- live state (written from the cable thread) ----
@@ -48,7 +48,13 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
     @Volatile var message: String? = null
         set(v) { field = v; postInvalidate() }
 
-    private var mode = 0           // 0 main, 1 G-force + traces, 2 big sport
+    private var mode = 0           // 0 main, 1 G-force, 2 big, 3 lap, 4 drift, 5 HUD
+    private val MODES = listOf("MAIN", "G-FORCE", "BIG", "LAP", "DRIFT", "HUD")
+    private val sessionStart = System.currentTimeMillis()
+    val lap = LapTimer()
+    @Volatile private var gpsMph = 0.0
+    private val lineRect = RectF()
+    private var saidWarm = false; private var saidHot = false
     private var sport = false
     private var shownRpm = 0.0
     private var shownSpeed = 0.0
@@ -80,6 +86,10 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
     private var peakLat = 0.0; private var peakAcc = 0.0; private var peakBrake = 0.0
     private val gTrail = ArrayDeque<Pair<Float, Float>>()
     private var hasSensor = false
+    private val grav = doubleArrayOf(0.0, 0.0, 9.81)
+    @Volatile private var yaw = 0.0          // rad/s around the vertical axis
+    private var sliding = false; private var slideT = 0.0; private var slideScore = 0.0; private var notSlidingFor = 0.0
+    private var bestSlide = 0.0; private var totalScore = 0.0; private var slides = 0; private var lastDriftT = 0L
 
     // shift beep
     private var tone: ToneGenerator? = null
@@ -129,6 +139,8 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         super.onAttachedToWindow()
         val s = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         if (s != null) { hasSensor = sm.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME) }
+        sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        sm.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 90) } catch (e: Exception) { null }
     }
 
@@ -140,6 +152,13 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
 
     // Tablet mounted upright in landscape facing the driver: x = sideways, z = forward/back.
     override fun onSensorChanged(e: SensorEvent) {
+        if (e.sensor.type == Sensor.TYPE_GRAVITY) { for (i in 0..2) grav[i] = e.values[i].toDouble(); return }
+        if (e.sensor.type == Sensor.TYPE_GYROSCOPE) {
+            val gn = Math.sqrt(grav[0] * grav[0] + grav[1] * grav[1] + grav[2] * grav[2]).coerceAtLeast(0.1)
+            val y = (e.values[0] * grav[0] + e.values[1] * grav[1] + e.values[2] * grav[2]) / gn
+            yaw += (y - yaw) * 0.3
+            return
+        }
         val linear = e.sensor.type == Sensor.TYPE_LINEAR_ACCELERATION
         val ax = e.values[0] / 9.81; val az = e.values[2] / 9.81
         val lat = if (linear) ax else ax          // plain accelerometer still includes gravity; zeroing removes it
@@ -198,20 +217,28 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         if (timerRunning && mph >= 60) {
             timerRunning = false
             val t = (now - timerStart) / 1000.0
+            val newBest = best060 == null || t < best060!!
             last060 = t; best060 = min(best060 ?: t, t)
+            speak(if (newBest) "New best. Zero to sixty, %.1f seconds".format(t) else "Zero to sixty, %.1f seconds".format(t))
         }
         if (now - rateTime >= 1000) { rate = updates; updates = 0; rateTime = now }
         // fuel: petrol burns 1 g of fuel per 14.7 g of air; 737 g per litre
         val maf = values[0x10]
-        if (lastEcoT != 0L && maf != null) {
+        if (lastEcoT != 0L) {
             val dt = (now - lastEcoT) / 1000.0
-            fuelUsedL += maf / 14.7 / 737.0 * dt
+            if (maf != null) fuelUsedL += maf / 14.7 / 737.0 * dt
             distMi += mph * dt / 3600
+            trackDrift(mph, dt)
+        }
+        values[0x05]?.let { cool ->
+            if (!saidWarm && cool >= 80) { saidWarm = true; speak("Engine warm") }
+            if (cool >= 110 && !saidHot) { saidHot = true; speak("Warning. Engine hot") }
+            if (cool < 105) saidHot = false
         }
         lastEcoT = now
         maf?.let { peakHp = max(peakHp, it * 1.32) }
         // shift beep in Sport mode
-        if (sport && rpm >= shiftRpm && !beeped) { beeped = true; try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 120) } catch (_: Exception) { } }
+        if (sport && rpm >= shiftRpm && !beeped) { beeped = true; try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 120) } catch (_: Exception) { }; speak("Shift") }
         if (rpm < shiftRpm - 800) beeped = false
         // traces
         if (now - lastTrace >= 100) {
@@ -222,6 +249,49 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         // G peaks
         peakLat = max(peakLat, abs(gx)); if (gy > 0) peakAcc = max(peakAcc, gy) else peakBrake = max(peakBrake, -gy)
     }
+
+    /**
+     * Slide detection from the tablet gyro: in a normal corner the car turns at about
+     * sideways-G divided by speed. Turning much faster than that means the rear is sliding.
+     */
+    private fun trackDrift(mph: Double, dt: Double) {
+        val v = mph * 0.44704
+        val expected = if (v > 3) abs(gx * 9.81) / v else 0.0
+        val excess = abs(yaw) - expected
+        val isSlide = mph > 10 && abs(yaw) > 0.3 && excess > 0.2
+        if (isSlide) {
+            if (!sliding) { sliding = true; slideT = 0.0; slideScore = 0.0 }
+            notSlidingFor = 0.0; slideT += dt; slideScore += Math.toDegrees(excess) * dt * (mph / 30.0)
+        } else if (sliding) {
+            notSlidingFor += dt
+            if (notSlidingFor > 0.4) {
+                sliding = false
+                if (slideT > 0.5) {
+                    slides++; totalScore += slideScore
+                    if (slideScore > bestSlide) { bestSlide = slideScore; if (mode == 4) speak("Best slide") }
+                }
+            }
+        }
+    }
+
+    /** GPS fix from the activity: drives the lap timer. */
+    fun onLocation(lat: Double, lon: Double, acc: Float, speedMps: Float, t: Long) {
+        gpsMph = speedMps * 2.23694
+        when (lap.update(lat, lon, acc, t)) {
+            "start" -> speak("Lap started")
+            "best" -> speak("Best lap. " + fmtLapSpoken(lap.best))
+            "lap" -> speak("Lap. " + fmtLapSpoken(lap.laps.lastOrNull()))
+        }
+    }
+    private fun fmtLapSpoken(ms: Long?) = ms?.let { "%d minutes %.1f seconds".format(it / 60000, (it % 60000) / 1000.0) } ?: ""
+
+    /** Summary of this session for the trip log. */
+    fun trip(): org.json.JSONObject = org.json.JSONObject()
+        .put("start", sessionStart).put("mins", (System.currentTimeMillis() - sessionStart) / 60000.0)
+        .put("miles", distMi).put("fuelL", fuelUsedL).put("top", topSpeed).put("peakRpm", peakRpm)
+        .put("best060", best060 ?: -1.0).put("peakG", maxOf(peakLat, peakAcc, peakBrake))
+        .put("bestLap", lap.best ?: -1L).put("laps", lap.laps.size).put("drift", totalScore)
+        .put("car", profile.name)
 
     private fun mpgText(mph: Double): Pair<String, String> {
         val maf = values[0x10] ?: return "--" to "mpg"
@@ -236,7 +306,9 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         if (e.action != MotionEvent.ACTION_UP) return true
         when {
             exitRect.contains(e.x, e.y) -> onExit()
-            modeRect.contains(e.x, e.y) -> mode = (mode + 1) % 3
+            modeRect.contains(e.x, e.y) -> mode = (mode + 1) % MODES.size
+            mode == 3 && lineRect.contains(e.x, e.y) -> { if (lap.hasFix) { lap.setLine(); speak("Start line set") } else speak("No GPS yet") }
+            mode == 4 && statsRect.contains(e.x, e.y) -> { bestSlide = 0.0; totalScore = 0.0; slides = 0 }
             sportRect.contains(e.x, e.y) -> { sport = !sport; beeped = false }
             sport && barRect.contains(e.x, e.y) -> shiftIdx = (shiftIdx + 1) % SHIFT_POINTS.size
             mode == 1 && gRect.contains(e.x, e.y) -> { zeroX += gx; zeroY += gy; gx = 0.0; gy = 0.0; peakLat = 0.0; peakAcc = 0.0; peakBrake = 0.0; gTrail.clear() }
@@ -260,7 +332,10 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         when (mode) {
             0 -> drawMain(c, w, h, pad, rpm, mph)
             1 -> drawG(c, w, h, pad, mph)
-            else -> drawBig(c, w, h, pad, rpm)
+            2 -> drawBig(c, w, h, pad, rpm)
+            3 -> drawLap(c, w, h, pad)
+            4 -> drawDrift(c, w, h, pad, mph)
+            else -> drawHud(c, w, h, rpm)
         }
         drawWarnings(c, w, h)
         message?.let {
@@ -312,15 +387,16 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         val sx = barL + (barR - barL) * (shiftRpm / RPM_MAX).toFloat()
         stroke.color = Color.WHITE; stroke.strokeWidth = 4f; c.drawLine(sx, barT, sx, barB, stroke)
         txt.textSize = h * 0.032f; txt.color = Color.argb(170, 255, 255, 255)
-        for (k in 0..7) {
+        val kMax = (RPM_MAX / 1000).toInt()
+        for (k in 0..kMax) {
             val x = barL + (barR - barL) * (k * 1000 / RPM_MAX).toFloat()
-            txt.textAlign = if (k == 0) Paint.Align.LEFT else if (k == 7) Paint.Align.RIGHT else Paint.Align.CENTER
-            c.drawText(k.toString(), x + if (k == 0) 8f else if (k == 7) -8f else 0f, barB - h * 0.015f, txt)
+            txt.textAlign = if (k == 0) Paint.Align.LEFT else if (k == kMax) Paint.Align.RIGHT else Paint.Align.CENTER
+            c.drawText(k.toString(), x + if (k == 0) 8f else if (k == kMax) -8f else 0f, barB - h * 0.015f, txt)
         }
         modeRect.set(w * 0.70f, barT, w * 0.79f, barB)
         sportRect.set(w * 0.80f, barT, w * 0.92f, barB)
         exitRect.set(w * 0.93f, barT, w - pad, barB)
-        button(c, modeRect, listOf("MAIN", "G-FORCE", "BIG")[mode], false, h)
+        button(c, modeRect, MODES[mode], false, h)
         button(c, sportRect, "SPORT", sport, h)
         button(c, exitRect, "✕", false, h)
     }
@@ -471,6 +547,80 @@ class RaceDashView(ctx: Context, private val onExit: () -> Unit) : View(ctx), Se
         val cool = values[0x05]
         txt.textSize = h * 0.04f; txt.color = if (cool != null && cool < 70) AMBER else DIM
         c.drawText(cool?.let { "Coolant %.0f°".format(it) } ?: "", w * 0.86f, h * 0.9f, txt)
+    }
+
+    // ---------------- screen 3: GPS lap timer ----------------
+    private fun drawLap(c: Canvas, w: Float, h: Float, pad: Float) {
+        val now = System.currentTimeMillis()
+        val cur = if (lap.lapStart != 0L) now - lap.lapStart else null
+        num.textAlign = Paint.Align.CENTER; num.color = INK; num.textSize = h * 0.2f
+        c.drawText(fmtLap(cur), w * 0.36f, h * 0.45f, num)
+        val dlt = lap.delta(now)
+        if (dlt != null) {
+            num.textSize = h * 0.12f; num.color = if (dlt <= 0) GREEN else RED
+            c.drawText("%+.2f".format(dlt), w * 0.36f, h * 0.62f, num)
+        }
+        txt.textAlign = Paint.Align.CENTER; txt.color = DIM; txt.textSize = h * 0.035f
+        c.drawText(when {
+            !lap.hasFix -> "Waiting for GPS…"
+            !lap.lineSet -> "Drive to your start/finish line and tap SET LINE as you cross it"
+            lap.lapStart == 0L -> "Line set. Timing starts when you next cross it"
+            else -> "GPS ±%.0f m".format(lap.accuracy)
+        }, w * 0.36f, h * 0.72f, txt)
+        lineRect.set(w * 0.1f, h * 0.78f, w * 0.62f, h * 0.92f)
+        button(c, lineRect, if (lap.lineSet) "RESET LINE HERE" else "SET LINE", !lap.lineSet, h)
+        // right: best, last, list
+        val l = w * 0.7f; val rr = w - pad
+        tile(c, l, h * 0.22f, rr, h * 0.36f, "Best lap", fmtLap(lap.best), "", null, false)
+        tile(c, l, h * 0.38f, rr, h * 0.52f, "Last lap", fmtLap(lap.laps.lastOrNull()), "", null, false)
+        txt.textAlign = Paint.Align.LEFT; txt.textSize = h * 0.035f
+        lap.laps.takeLast(6).reversed().forEachIndexed { i, t ->
+            txt.color = if (t == lap.best) GREEN else INK
+            c.drawText("Lap ${lap.laps.size - i}   ${fmtLap(t)}", l + 8, h * 0.6f + i * h * 0.055f, txt)
+        }
+    }
+
+    // ---------------- screen 4: drift ----------------
+    private fun drawDrift(c: Canvas, w: Float, h: Float, pad: Float, mph: Double) {
+        num.textAlign = Paint.Align.CENTER
+        num.color = if (sliding) ACC else INK; num.textSize = h * 0.26f
+        c.drawText("%.0f".format(if (sliding) slideScore else 0.0), w * 0.36f, h * 0.55f, num)
+        txt.textAlign = Paint.Align.CENTER; txt.textSize = h * 0.05f
+        txt.color = if (sliding) ACC else DIM
+        c.drawText(if (sliding) "SLIDING  %.1f s".format(slideT) else "slide score", w * 0.36f, h * 0.64f, txt)
+        // yaw meter
+        val cx = w * 0.36f; val y = h * 0.78f; val half = w * 0.25f
+        fill.color = PANEL; r.set(cx - half, y - h * 0.03f, cx + half, y + h * 0.03f); c.drawRoundRect(r, 10f, 10f, fill)
+        val k = (Math.toDegrees(yaw) / 60.0).coerceIn(-1.0, 1.0).toFloat()
+        fill.color = if (sliding) ACC else BLUE
+        r.set(minOf(cx, cx + k * half), y - h * 0.03f, maxOf(cx, cx + k * half), y + h * 0.03f); c.drawRect(r, fill)
+        txt.color = DIM; txt.textSize = h * 0.03f
+        c.drawText("rotation %.0f°/s".format(Math.toDegrees(yaw)), cx, y + h * 0.08f, txt)
+        val l = w * 0.7f; val rr = w - pad
+        tile(c, l, h * 0.22f, rr, h * 0.36f, "Best slide", "%.0f".format(bestSlide), "pts", null, false)
+        tile(c, l, h * 0.38f, rr, h * 0.52f, "Session", "%.0f".format(totalScore), "pts", null, false)
+        tile(c, l, h * 0.54f, rr, h * 0.68f, "Slides", "$slides", "", null, false)
+        tile(c, l, h * 0.70f, rr, h * 0.84f, "Speed", "%.0f".format(mph), "mph", null, false)
+        statsRect.set(l, h * 0.22f, rr, h * 0.68f)
+        txt.textAlign = Paint.Align.RIGHT; txt.color = DIM; txt.textSize = h * 0.026f
+        c.drawText("Estimated from the tablet's gyro. Private ground only.", rr, h * 0.92f, txt)
+    }
+
+    // ---------------- screen 5: head-up display (mirrored for the windscreen) ----------------
+    private fun drawHud(c: Canvas, w: Float, h: Float, rpm: Double) {
+        fill.color = Color.BLACK; c.drawRect(0f, h * 0.2f, w, h, fill)
+        c.save(); c.scale(-1f, 1f, w / 2, h / 2)
+        val hudGreen = Color.parseColor("#3DFF7A")
+        num.textAlign = Paint.Align.CENTER; num.color = hudGreen; num.textSize = h * 0.42f
+        c.drawText("%d".format(shownSpeed.toInt()), w * 0.42f, h * 0.7f, num)
+        num.textSize = h * 0.28f; num.color = if (rpm >= shiftRpm && flashOn()) RED else Color.WHITE
+        c.drawText(shownGear, w * 0.82f, h * 0.66f, num)
+        val fr = (shownRpm / RPM_MAX).coerceIn(0.0, 1.0).toFloat()
+        fill.color = if (rpm >= shiftRpm) RED else hudGreen
+        r.set(w * 0.1f, h * 0.82f, w * 0.1f + w * 0.8f * fr, h * 0.88f); c.drawRect(r, fill)
+        c.restore()
+        txt.textAlign = Paint.Align.CENTER; txt.color = DIM; txt.textSize = h * 0.028f
+        c.drawText("Lay the tablet flat on the dash, max brightness, night driving works best", w / 2, h * 0.97f, txt)
     }
 
     private fun drawWarnings(c: Canvas, w: Float, h: Float) {
