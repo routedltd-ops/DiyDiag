@@ -54,6 +54,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
     val lap = LapTimer()
     @Volatile private var gpsMph = 0.0
     private val lineRect = RectF()
+    private var hudVertical = true   // flip top-to-bottom (tablet top edge towards the windscreen)
     private var saidWarm = false; private var saidHot = false
     private var sport = false
     private var shownRpm = 0.0
@@ -309,6 +310,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
             modeRect.contains(e.x, e.y) -> mode = (mode + 1) % MODES.size
             mode == 3 && lineRect.contains(e.x, e.y) -> { if (lap.hasFix) { lap.setLine(); speak("Start line set") } else speak("No GPS yet") }
             mode == 4 && statsRect.contains(e.x, e.y) -> { bestSlide = 0.0; totalScore = 0.0; slides = 0 }
+            mode == 5 && e.y > height * 0.2f -> hudVertical = !hudVertical
             sportRect.contains(e.x, e.y) -> { sport = !sport; beeped = false }
             sport && barRect.contains(e.x, e.y) -> shiftIdx = (shiftIdx + 1) % SHIFT_POINTS.size
             mode == 1 && gRect.contains(e.x, e.y) -> { zeroX += gx; zeroY += gy; gx = 0.0; gy = 0.0; peakLat = 0.0; peakAcc = 0.0; peakBrake = 0.0; gTrail.clear() }
@@ -609,7 +611,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
     // ---------------- screen 5: head-up display (mirrored for the windscreen) ----------------
     private fun drawHud(c: Canvas, w: Float, h: Float, rpm: Double) {
         fill.color = Color.BLACK; c.drawRect(0f, h * 0.2f, w, h, fill)
-        c.save(); c.scale(-1f, 1f, w / 2, h / 2)
+        c.save(); if (hudVertical) c.scale(1f, -1f, w / 2, (h * 0.2f + h) / 2) else c.scale(-1f, 1f, w / 2, h / 2)
         val hudGreen = Color.parseColor("#3DFF7A")
         num.textAlign = Paint.Align.CENTER; num.color = hudGreen; num.textSize = h * 0.42f
         c.drawText("%d".format(shownSpeed.toInt()), w * 0.42f, h * 0.7f, num)
@@ -620,7 +622,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         r.set(w * 0.1f, h * 0.82f, w * 0.1f + w * 0.8f * fr, h * 0.88f); c.drawRect(r, fill)
         c.restore()
         txt.textAlign = Paint.Align.CENTER; txt.color = DIM; txt.textSize = h * 0.028f
-        c.drawText("Lay the tablet flat on the dash, max brightness, night driving works best", w / 2, h * 0.97f, txt)
+        c.drawText("Tap the screen to flip the HUD the other way · max brightness · best at night", w / 2, h * 0.215f, txt)
     }
 
     private fun drawWarnings(c: Canvas, w: Float, h: Float) {
