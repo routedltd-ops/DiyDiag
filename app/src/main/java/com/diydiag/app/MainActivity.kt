@@ -48,8 +48,8 @@ import kotlin.math.sin
 
 class MainActivity : AppCompatActivity() {
     private val io = Executors.newSingleThreadExecutor().asCoroutineDispatcher() // one job on the cable at a time
-    private var link: UsbLink? = null
-    private var obd: KLineObd? = null
+    internal var link: UsbLink? = null
+    internal var obd: KLineObd? = null
     private var ds2: Ds2? = null
     private var kwp: BmwKwp? = null
     private var busy = false
@@ -59,6 +59,13 @@ class MainActivity : AppCompatActivity() {
     private var logging = false
     private var lastLog: File? = null
     private var pending: Updater.Release? = null
+    private var tts: android.speech.tts.TextToSpeech? = null
+    private var locListener: android.location.LocationListener? = null
+
+    internal fun speak(s: String) {
+        if (!Prefs.voice(this)) return
+        tts?.speak(s, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "diydiag")
+    }
 
     // UI
     private lateinit var root: FrameLayout
@@ -94,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         else registerReceiver(permissionReceiver, f)
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) connect()
         checkUpdate(false)
+        tts = android.speech.tts.TextToSpeech(this) { st -> if (st == android.speech.tts.TextToSpeech.SUCCESS) tts?.language = java.util.Locale.UK }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -103,6 +111,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         unregisterReceiver(permissionReceiver)
+        tts?.shutdown()
         link?.close()
         super.onDestroy()
     }
@@ -119,16 +128,16 @@ class MainActivity : AppCompatActivity() {
     // =====================================================================
     // Building blocks
     // =====================================================================
-    private fun d(v: Number) = dp(v).toInt()
+    internal fun d(v: Number) = dp(v).toInt()
 
-    private fun text(s: String, size: Float = 16f, color: Int = Pal.INK, bold: Boolean = false) = TextView(this).apply {
+    internal fun text(s: String, size: Float = 16f, color: Int = Pal.INK, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.DEFAULT_BOLD
         setPadding(0, d(4), 0, d(4))
     }
 
-    private fun heading(s: String) = text(s, 20f, Pal.INK, true).apply { setPadding(0, d(22), 0, d(4)) }
+    internal fun heading(s: String) = text(s, 20f, Pal.INK, true).apply { setPadding(0, d(22), 0, d(4)) }
 
-    private fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(this).apply {
+    internal fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(this).apply {
         text = label; isAllCaps = false; textSize = 15f; typeface = Typeface.DEFAULT_BOLD
         setTextColor(if (primary) Color.BLACK else Pal.INK)
         background = rounded(context, if (primary) Pal.YELLOW else Pal.PANEL2, if (primary) 0 else Pal.LINE, 12f)
@@ -138,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = d(10) }
     }
 
-    private fun card(title: String, body: String, accent: Int): LinearLayout = LinearLayout(this).apply {
+    internal fun card(title: String, body: String, accent: Int): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = rounded(context, Pal.PANEL, Pal.LINE, 14f)
         setPadding(d(16), d(12), d(16), d(14))
@@ -148,17 +157,17 @@ class MainActivity : AppCompatActivity() {
         if (body.isNotEmpty()) addView(text(body, 14f, Pal.DIM))
     }
 
-    private fun box(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    internal fun box(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
     private fun setConn(s: String) = runOnUiThread { connText.text = s }
-    private fun setStatus(s: String) = runOnUiThread { pageStatus?.text = s }
+    internal fun setStatus(s: String) = runOnUiThread { pageStatus?.text = s }
 
-    private fun log(s: String) = runOnUiThread {
+    internal fun log(s: String) = runOnUiThread {
         logText.append(s).append('\n')
         if (logText.length > 40000) logText.delete(0, logText.length - 30000)
     }
 
-    private suspend fun ui(block: () -> Unit) = withContext(Dispatchers.Main) { block() }
+    internal suspend fun ui(block: () -> Unit) = withContext(Dispatchers.Main) { block() }
 
     // =====================================================================
     // Home screen
@@ -198,6 +207,9 @@ class MainActivity : AppCompatActivity() {
             Triple("chip", "BMW modules", "Scan every module on the car"),
             Triple("engine", "Engine computer", "N42 DME over KWP2000"),
             Triple("log", "Data logger", "Record a drive to a spreadsheet"),
+            Triple("flag", "Trips", "Your drives, fuel cost and bests"),
+            Triple("cog", "Service", "Oil, plugs, filters, brake fluid"),
+            Triple("pulse", "Tests", "Idle smoothness, charging, cranking"),
             Triple("cog", "Settings", "Updates, cable, log")
         )
         val cols = if (resources.configuration.screenWidthDp >= 700) 4 else 2
@@ -235,6 +247,9 @@ class MainActivity : AppCompatActivity() {
             "BMW modules" -> openPage(title) { modulesPage(it) }
             "Engine computer" -> openPage(title) { dmePage(it) }
             "Data logger" -> openPage(title) { loggerPage(it) }
+            "Trips" -> openPage(title) { tripsPage(it) }
+            "Service" -> openPage(title) { servicePage(it) }
+            "Tests" -> openPage(title) { testsPage(it) }
             else -> openPage(title) { settingsPage(it) }
         }
     }
@@ -242,7 +257,7 @@ class MainActivity : AppCompatActivity() {
     // =====================================================================
     // Pages (slide in over the home screen)
     // =====================================================================
-    private fun openPage(title: String, build: (LinearLayout) -> Unit) {
+    internal fun openPage(title: String, build: (LinearLayout) -> Unit) {
         if (page != null) return
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(d(18), d(14), d(18), d(40)) }
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -267,7 +282,7 @@ class MainActivity : AppCompatActivity() {
         home.animate().alpha(0.3f).translationX(-root.width * 0.15f).setDuration(280).start()
     }
 
-    private fun closePage() {
+    internal fun closePage() {
         val p = page ?: return
         if (busy) { setStatus("Wait for the current job to finish."); return }
         page = null; pageStatus = null; pageRadar = null
@@ -277,7 +292,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Runs a job on the cable thread with the radar spinning. */
-    private fun job(start: String, needCable: Boolean = true, block: suspend () -> Unit) {
+    internal fun job(start: String, needCable: Boolean = true, block: suspend () -> Unit) {
         if (needCable && link == null) { setStatus("Connect the cable first (go back and tap Connect)."); return }
         if (busy) return
         busy = true; setStatus(start); pageRadar?.visibility = View.VISIBLE
@@ -687,7 +702,8 @@ class MainActivity : AppCompatActivity() {
     // =====================================================================
     // Settings
     // =====================================================================
-    private fun settingsPage(c: LinearLayout) {
+    internal fun settingsPage(c: LinearLayout) {
+        carSettings(c)
         val upText = text("Build ${Updater.installedBuild(this)}", 15f, Pal.INK)
         c.addView(heading("Updates")); c.addView(upText)
         c.addView(button(pending?.let { "Update to build ${it.build}" } ?: "Check for updates", pending != null) {
@@ -759,7 +775,7 @@ class MainActivity : AppCompatActivity() {
     private fun openRace(demo: Boolean) {
         if (!demo && link == null) { setConn("Connect the cable first, or try the demo."); return }
         if (busy || dash != null) return
-        val v = RaceDashView(this) { closeRace() }
+        val v = RaceDashView(this, Prefs.active(this), { msg -> runOnUiThread { speak(msg) } }) { closeRace() }
         dash = v
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         v.alpha = 0f; v.animate().alpha(1f).setDuration(300).start()
@@ -770,6 +786,7 @@ class MainActivity : AppCompatActivity() {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+        startGps(v)
         busy = true
         raceJob = lifecycleScope.launch(io) {
             try { if (demo) runDemo(v) else runLive(v) }
@@ -777,7 +794,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startGps(v: RaceDashView) {
+        val lm = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 7); return
+        }
+        val l = android.location.LocationListener { loc -> v.onLocation(loc.latitude, loc.longitude, loc.accuracy, loc.speed, System.currentTimeMillis()) }
+        locListener = l
+        try { lm.requestLocationUpdates(android.location.LocationManager.GPS_PROVIDER, 0L, 0f, l) } catch (e: Exception) { log("GPS: ${e.message}") }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (code == 7 && res.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) dash?.let { startGps(it) }
+    }
+
     private fun closeRace() {
+        locListener?.let { (getSystemService(LOCATION_SERVICE) as android.location.LocationManager).removeUpdates(it) }; locListener = null
+        val summary = dash?.trip()
         raceJob?.cancel(); raceJob = null
         logger?.let { lastLog = it.file; it.close() }; logger = null
         dash?.let { root.removeView(it) }
@@ -786,6 +820,10 @@ class MainActivity : AppCompatActivity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        if (summary != null && (summary.optDouble("miles") > 0.2 || summary.optDouble("mins") > 2)) {
+            Prefs.addTrip(this, summary)
+            if (page == null) openPage("Trip summary") { tripSummary(it, summary) }
+        }
     }
 
     private fun startLogger(cols: List<Pid>) {
