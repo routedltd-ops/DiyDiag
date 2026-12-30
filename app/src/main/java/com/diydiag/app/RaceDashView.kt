@@ -49,7 +49,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         set(v) { field = v; postInvalidate() }
 
     private var mode = 0           // 0 main, 1 G-force, 2 big, 3 lap, 4 drift, 5 HUD
-    private val MODES = listOf("MAIN", "G-FORCE", "BIG", "LAP", "DRIFT", "HUD")
+    private val MODES = listOf("MAIN", "GAUGES", "G-FORCE", "BIG", "LAP", "DRIFT", "HUD")
     private val sessionStart = System.currentTimeMillis()
     val lap = LapTimer()
     @Volatile private var gpsMph = 0.0
@@ -271,7 +271,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
                 sliding = false
                 if (slideT > 0.5) {
                     slides++; totalScore += slideScore
-                    if (slideScore > bestSlide) { bestSlide = slideScore; if (mode == 4) speak("Best slide") }
+                    if (slideScore > bestSlide) { bestSlide = slideScore; if (mode == 5) speak("Best slide") }
                 }
             }
         }
@@ -314,12 +314,13 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         when {
             exitRect.contains(e.x, e.y) -> onExit()
             modeRect.contains(e.x, e.y) -> mode = (mode + 1) % MODES.size
-            mode == 3 && lineRect.contains(e.x, e.y) -> { if (lap.hasFix) { lap.setLine(); speak("Start line set") } else speak("No GPS yet") }
-            mode == 4 && statsRect.contains(e.x, e.y) -> { bestSlide = 0.0; totalScore = 0.0; slides = 0 }
-            mode == 5 && e.y > height * 0.2f -> hudVertical = !hudVertical
+            mode == 4 && lineRect.contains(e.x, e.y) -> { if (lap.hasFix) { lap.setLine(); speak("Start line set") } else speak("No GPS yet") }
+            mode == 5 && statsRect.contains(e.x, e.y) -> { bestSlide = 0.0; totalScore = 0.0; slides = 0 }
+            mode == 6 && e.y > height * 0.2f -> hudVertical = !hudVertical
+            mode == 1 && gRect.contains(e.x, e.y) -> peakBoost = 0.0
             sportRect.contains(e.x, e.y) -> { sport = !sport; beeped = false }
             sport && barRect.contains(e.x, e.y) -> shiftIdx = (shiftIdx + 1) % SHIFT_POINTS.size
-            mode == 1 && gRect.contains(e.x, e.y) -> { zeroX += gx; zeroY += gy; gx = 0.0; gy = 0.0; peakLat = 0.0; peakAcc = 0.0; peakBrake = 0.0; gTrail.clear() }
+            mode == 2 && gRect.contains(e.x, e.y) -> { zeroX += gx; zeroY += gy; gx = 0.0; gy = 0.0; peakLat = 0.0; peakAcc = 0.0; peakBrake = 0.0; gTrail.clear() }
             statsRect.contains(e.x, e.y) -> { peakRpm = 0.0; topSpeed = 0.0; best060 = null; last060 = null; peakHp = 0.0; peakBoost = 0.0; fuelUsedL = 0.0; distMi = 0.0 }
         }
         invalidate()
@@ -339,13 +340,14 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         drawTopRow(c, w, h, pad, mph)
         when (mode) {
             0 -> drawMain(c, w, h, pad, rpm, mph)
-            1 -> drawG(c, w, h, pad, mph)
-            2 -> drawBig(c, w, h, pad, rpm)
-            3 -> drawLap(c, w, h, pad)
-            4 -> drawDrift(c, w, h, pad, mph)
+            1 -> drawGauges(c, w, h, pad, rpm)
+            2 -> drawG(c, w, h, pad, mph)
+            3 -> drawBig(c, w, h, pad, rpm)
+            4 -> drawLap(c, w, h, pad)
+            5 -> drawDrift(c, w, h, pad, mph)
             else -> drawHud(c, w, h, rpm)
         }
-        if ((mode == 5) != hudBright) { hudBright = mode == 5; setMaxBrightness(hudBright) }
+        if ((mode == 6) != hudBright) { hudBright = mode == 6; setMaxBrightness(hudBright) }
         drawWarnings(c, w, h)
         message?.let {
             fill.color = Color.argb(225, 11, 13, 16); c.drawRect(0f, 0f, w, h, fill)
@@ -473,7 +475,92 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         c.drawText("RPM", cx + w * 0.09f + num.measureText("0000") / 2 + 6, midB, txt)
     }
 
-    // ---------------- screen 1: G-force and traces ----------------
+    // ---------------- screen 1: gauges (boost dial, temps, oil pressure, gear, speed, rpm) ----------------
+    private var shownBoost = 0.0
+    private val BOOST_MIN = -15.0; private val BOOST_MAX = 25.0
+
+    private fun drawGauges(c: Canvas, w: Float, h: Float, pad: Float, rpm: Double) {
+        val top = h * 0.22f; val bot = h - pad
+        // boost dial
+        val size = min(w * 0.4f, bot - top)
+        val cx = pad + size / 2; val cy = top + size / 2 + h * 0.02f; val rad = size / 2 - 10
+        gRect.set(cx - rad, cy - rad, cx + rad, cy + rad)
+        val b = boostPsi()
+        shownBoost += ((b ?: 0.0) - shownBoost) * 0.2
+        fill.color = PANEL; c.drawCircle(cx, cy, rad, fill)
+        val start = 135f; val sweep = 270f
+        fun ang(v: Double) = start + sweep * ((v - BOOST_MIN) / (BOOST_MAX - BOOST_MIN)).toFloat().coerceIn(0f, 1f)
+        r.set(cx - rad * 0.86f, cy - rad * 0.86f, cx + rad * 0.86f, cy + rad * 0.86f)
+        stroke.strokeWidth = rad * 0.07f; stroke.strokeCap = Paint.Cap.BUTT
+        stroke.color = BLUE; c.drawArc(r, ang(BOOST_MIN), ang(0.0) - ang(BOOST_MIN), false, stroke)
+        stroke.color = AMBER; c.drawArc(r, ang(0.0), ang(18.0) - ang(0.0), false, stroke)
+        stroke.color = RED; c.drawArc(r, ang(18.0), ang(BOOST_MAX) - ang(18.0), false, stroke)
+        stroke.strokeCap = Paint.Cap.ROUND
+        // ticks and numbers every 5 psi
+        txt.textAlign = Paint.Align.CENTER; txt.color = INK; txt.textSize = rad * 0.1f
+        stroke.color = INK
+        var v = BOOST_MIN
+        while (v <= BOOST_MAX) {
+            val a = Math.toRadians(ang(v).toDouble())
+            val x1 = cx + Math.cos(a) * rad * 0.74; val y1 = cy + Math.sin(a) * rad * 0.74
+            val x2 = cx + Math.cos(a) * rad * 0.8; val y2 = cy + Math.sin(a) * rad * 0.8
+            stroke.strokeWidth = 4f; c.drawLine(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), stroke)
+            c.drawText("%.0f".format(v), (cx + Math.cos(a) * rad * 0.6).toFloat(), (cy + Math.sin(a) * rad * 0.6 + rad * 0.035).toFloat(), txt)
+            v += 5.0
+        }
+        // peak marker
+        if (peakBoost > 0) {
+            val a = Math.toRadians(ang(peakBoost).toDouble())
+            fill.color = RED
+            c.drawCircle((cx + Math.cos(a) * rad * 0.93).toFloat(), (cy + Math.sin(a) * rad * 0.93).toFloat(), rad * 0.035f, fill)
+        }
+        // needle
+        val na = Math.toRadians(ang(shownBoost).toDouble())
+        stroke.color = if (shownBoost > 18) RED else ACC; stroke.strokeWidth = rad * 0.035f
+        c.drawLine(cx, cy, (cx + Math.cos(na) * rad * 0.82).toFloat(), (cy + Math.sin(na) * rad * 0.82).toFloat(), stroke)
+        fill.color = OFF; c.drawCircle(cx, cy, rad * 0.09f, fill)
+        num.textAlign = Paint.Align.CENTER; num.color = INK; num.textSize = rad * 0.2f
+        c.drawText(b?.let { "%+.1f".format(shownBoost) } ?: "--", cx, cy + rad * 0.42f, num)
+        txt.color = DIM; txt.textSize = rad * 0.08f
+        c.drawText(if (b == null) "manifold pressure not reported" else if (shownBoost >= 0) "BOOST psi · peak %.1f".format(peakBoost) else "VACUUM psi", cx, cy + rad * 0.58f, txt)
+
+        // middle: gear, speed, rpm
+        val mx = pad + size + (w * 0.66f - pad - size) / 2
+        val shift = rpm >= shiftRpm
+        num.color = if (shift && flashOn()) RED else ACC; num.textSize = h * 0.3f
+        c.drawText(shownGear, mx, top + h * 0.3f, num)
+        num.color = INK; num.textSize = h * 0.11f
+        c.drawText("%d".format(shownSpeed.toInt()), mx, top + h * 0.45f, num)
+        txt.color = DIM; txt.textSize = h * 0.032f
+        c.drawText("MPH", mx, top + h * 0.5f, txt)
+        num.textSize = h * 0.08f; num.color = if (shift) RED else INK
+        c.drawText("%d".format((shownRpm / 10).toInt() * 10), mx, top + h * 0.62f, num)
+        c.drawText("RPM", mx, top + h * 0.67f, txt)
+
+        // right: temps and oil pressure
+        val l = w * 0.67f; val rr = w - pad
+        val rows = listOf(
+            Triple("Coolant", values[0x05], doubleArrayOf(40.0, 120.0, 105.0)),
+            Triple("Oil temp", values[0x5C], doubleArrayOf(40.0, 150.0, 130.0)),
+            Triple("Intake air", values[0x0F], doubleArrayOf(-10.0, 80.0, 55.0)),
+            Triple("Outside", values[0x46], doubleArrayOf(-20.0, 45.0, 99.0))
+        )
+        val rh = (bot - top) / 5
+        rows.forEachIndexed { i, (label, value, lim) ->
+            val t = top + i * rh
+            val bad = value != null && value >= lim[2]
+            val cold = label == "Coolant" && value != null && value < 70
+            tile(c, l, t + 4, rr, t + rh - 4, label, value?.let { "%.0f".format(it) } ?: "--", "°C",
+                value?.let { ((it - lim[0]) / (lim[1] - lim[0])).coerceIn(0.0, 1.0).toFloat() }, bad)
+            if (cold) { txt.textAlign = Paint.Align.RIGHT; txt.color = BLUE; txt.textSize = rh * 0.16f; c.drawText("COLD", rr - rh * 0.18f, t + rh * 0.78f, txt) }
+        }
+        val t = top + 4 * rh
+        tile(c, l, t + 4, rr, t + rh - 4, "Oil pressure", "--", "bar", null, false)
+        txt.textAlign = Paint.Align.RIGHT; txt.color = DIM; txt.textSize = rh * 0.14f
+        c.drawText("needs add-on sensor", rr - rh * 0.18f, t + rh * 0.78f, txt)
+    }
+
+    // ---------------- screen 2: G-force and traces ----------------
     private fun drawG(c: Canvas, w: Float, h: Float, pad: Float, mph: Double) {
         val top = h * 0.22f; val bot = h - pad
         val size = min(w * 0.42f, bot - top)
