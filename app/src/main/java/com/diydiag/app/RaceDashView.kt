@@ -239,6 +239,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         }
         lastEcoT = now
         maf?.let { peakHp = max(peakHp, it * 1.32) }
+        boostPsi()?.let { peakBoost = max(peakBoost, it) }
         // shift beep in Sport mode
         if (sport && rpm >= shiftRpm && !beeped) { beeped = true; try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 120) } catch (_: Exception) { }; speak("Shift") }
         if (rpm < shiftRpm - 800) beeped = false
@@ -295,6 +296,10 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         .put("bestLap", lap.best ?: -1L).put("laps", lap.laps.size).put("drift", totalScore)
         .put("car", profile.name)
 
+    /** Boost (+) or vacuum (-) in psi: manifold pressure minus outside air pressure. Null if the car doesn't report it. */
+    private fun boostPsi(): Double? = values[0x0B]?.let { (it - (values[0x33] ?: 101.3)) * 0.145038 }
+    private var peakBoost = 0.0
+
     private fun mpgText(mph: Double): Pair<String, String> {
         val maf = values[0x10] ?: return "--" to "mpg"
         val lph = maf / 14.7 / 737.0 * 3600
@@ -315,7 +320,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
             sportRect.contains(e.x, e.y) -> { sport = !sport; beeped = false }
             sport && barRect.contains(e.x, e.y) -> shiftIdx = (shiftIdx + 1) % SHIFT_POINTS.size
             mode == 1 && gRect.contains(e.x, e.y) -> { zeroX += gx; zeroY += gy; gx = 0.0; gy = 0.0; peakLat = 0.0; peakAcc = 0.0; peakBrake = 0.0; gTrail.clear() }
-            statsRect.contains(e.x, e.y) -> { peakRpm = 0.0; topSpeed = 0.0; best060 = null; last060 = null; peakHp = 0.0; fuelUsedL = 0.0; distMi = 0.0 }
+            statsRect.contains(e.x, e.y) -> { peakRpm = 0.0; topSpeed = 0.0; best060 = null; last060 = null; peakHp = 0.0; peakBoost = 0.0; fuelUsedL = 0.0; distMi = 0.0 }
         }
         invalidate()
         return true
@@ -424,6 +429,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
             Triple("Economy", mpgV, mpgU),
             Triple("Avg mpg", avgMpg(), ""),
             Triple("Est. power", values[0x10]?.let { "%.0f".format(it * 1.32) } ?: "--", "hp"),
+            Triple(if ((boostPsi() ?: 0.0) >= 0) "Boost" else "Vacuum", boostPsi()?.let { "%+.1f".format(it) } ?: "--", "psi"),
             Triple("Data rate", "$rate", "/s")
         )
         val extra = list.drop(8)
@@ -551,6 +557,7 @@ class RaceDashView(ctx: Context, private val profile: CarProfile, private val sp
         val cool = values[0x05]
         txt.textSize = h * 0.04f; txt.color = if (cool != null && cool < 70) AMBER else DIM
         c.drawText(cool?.let { "Coolant %.0f°".format(it) } ?: "", w * 0.86f, h * 0.9f, txt)
+        boostPsi()?.let { txt.color = if (it > 0) ACC else DIM; c.drawText("Boost %+.1f psi (peak %.1f)".format(it, peakBoost), w * 0.86f, h * 0.96f, txt) }
     }
 
     // ---------------- screen 3: GPS lap timer ----------------
